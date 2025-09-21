@@ -1,0 +1,13 @@
+streamlit
+requests
+tqdm
+sentence-transformers
+faiss-cpu
+networkx
+pyvis
+spacy
+transformers
+numpy
+pandas
+python-dotenv
+uvicorn
