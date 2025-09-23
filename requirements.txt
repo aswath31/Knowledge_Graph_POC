@@ -1,7 +1,0 @@
-streamlit
-spacy
-faiss-cpu
-neo4j
-requests
-pandas
-pyvis
