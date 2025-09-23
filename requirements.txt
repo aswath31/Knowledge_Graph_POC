@@ -1,13 +1,7 @@
 streamlit
-requests
-tqdm
-sentence-transformers
-faiss-cpu
-networkx
-pyvis
 spacy
-transformers
-numpy
+faiss-cpu
+neo4j
+requests
 pandas
-python-dotenv
-uvicorn
+pyvis

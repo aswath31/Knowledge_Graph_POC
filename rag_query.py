@@ -1,176 +1,76 @@
-# rag_query.py
-import os
-import json
-from typing import List
-import faiss
-import networkx as nx
-from utils import embed_texts, load_meta
-from openai import OpenAI
-from pathlib import Path
-import networkx as nx
+import numpy as np
+import logging
+from faiss_manager import FAISSManager
+from embeddings import get_embeddings, generate_answer
+from neo4j import GraphDatabase
 
-
-# -------------------------
-# NIM / LLM configuration
-# -------------------------
-NIM_API_KEY = os.environ.get(
-    "NIM_API_KEY",
-    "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"
+# ---------------- Setup Logging ----------------
+logging.basicConfig(
+    filename="app.log",
+    filemode="a",
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    level=logging.INFO
 )
-NIM_BASE_URL = os.environ.get("NIM_BASE_URL", "https://integrate.api.nvidia.com/v1")
-NIM_MODEL = os.environ.get("NIM_MODEL", "meta/llama-3.3-70b-instruct")  # example model
 
-client = OpenAI(base_url=NIM_BASE_URL, api_key=NIM_API_KEY)
+logging.info("RAG module initialized")
 
-# -------------------------
-# Paths
-# -------------------------
-FAISS_INDEX_PATH = os.environ.get("FAISS_INDEX_PATH", "faiss.index")
-META_PATH = os.environ.get("META_PATH", "meta.jsonl")
-GRAPH_PATH = os.environ.get("GRAPH_PATH", "kg.graphml")
+# ---------------- Neo4j Setup ----------------
+NEO4J_URI = "bolt://localhost:7687"
+NEO4J_USER = "neo4j"
+NEO4J_PASS = "test1234"  # set your password
+driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASS))
+logging.info("Connected to Neo4j")
 
-# -------------------------
-# FAISS search
-# -------------------------
-def search_faiss(query: str, index_path=FAISS_INDEX_PATH, meta_path=META_PATH, k=5):
-    if not os.path.exists(index_path):
-        raise FileNotFoundError(f"FAISS index not found at {index_path}. Build index first.")
-    index = faiss.read_index(index_path)
-    emb = embed_texts([query])
-    D, I = index.search(emb, k)
-    metas = load_meta(meta_path)
-    results = []
-    for idx in I[0]:
-        if idx < len(metas):
-            results.append(metas[idx])
-    return results
+# ---------------- Global FAISSManager Instance ----------------
+faiss_mgr: FAISSManager = None
 
-# -------------------------
-# Knowledge graph expansion
-# -------------------------
-def expand_with_graph(paper_meta_list: List[dict], graph_path=GRAPH_PATH, max_concepts=10):
-    if not os.path.exists(graph_path):
-        return [], []
-    G = nx.read_graphml(graph_path)
-    concepts = []
-    papers = [m["id"] for m in paper_meta_list]
-    for pid in papers:
-        if pid not in G:
-            continue
-        for nbr in G.neighbors(pid):
-            if G.nodes[nbr].get("type") == "concept":
-                concepts.append(nbr)
-    concepts = list(dict.fromkeys(concepts))[:max_concepts]
-    related_papers = set()
-    for c in concepts:
-        if c not in G:
-            continue
-        for nbr in G.neighbors(c):
-            if G.nodes[nbr].get("type") == "paper":
-                related_papers.add(nbr)
-    return concepts, list(related_papers)
+def set_faiss_index(manager: FAISSManager, ids: list):
+    global faiss_mgr
+    faiss_mgr = manager
+    faiss_mgr.ids = ids
+    logging.info(f"FAISS index set with {len(ids)} documents")
 
-# -------------------------
-# Prompt crafting
-# -------------------------
-def craft_prompt(query, top_papers, concepts, related_papers, max_context_chars=3000):
-    lines = []
-    lines.append("You are an assistant specialized in surveying research papers.")
-    lines.append(f"User query: {query}\n")
-    lines.append("Top relevant papers (titles only):")
-    for p in top_papers:
-        lines.append(f"- {p['title']} (id: {p['id']})")
-    if concepts:
-        lines.append("\nKey concepts:")
-        for c in concepts:
-            lines.append(f"- {c}")
-    lines.append("\nTask: Provide a concise answer to the user's query referencing the listed findings and suggest 2-3 follow-ups.")
-    prompt = "\n".join(lines)
-    if len(prompt) > max_context_chars:
-        prompt = prompt[:max_context_chars]
-    return prompt
-
-# -------------------------
-# NIM LLM caller
-# -------------------------
-def call_nim_llm(prompt: str, temperature=0.2, max_tokens=512):
-    """
-    Calls NVIDIA NIM API via OpenAI-compatible client.
-    """
+def search_faiss(query, k=5):
     try:
-        completion = client.chat.completions.create(
-            model=NIM_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=temperature,
-            top_p=0.7,
-            max_tokens=max_tokens,
-            stream=False
-        )
-        text = completion.choices[0].message.content.strip()
-        return {"raw": completion, "text": text}
+        embeddings = get_embeddings(query)
+        v = np.array(embeddings).astype("float32")
+        if faiss_mgr:
+            doc_ids = faiss_mgr.search(v, k)
+            logging.info(f"FAISS search for query '{query}' returned {len(doc_ids)} documents")
+            return doc_ids
+        else:
+            logging.warning("FAISS manager is not initialized")
+            return []
     except Exception as e:
-        return {"raw": None, "text": f"Error calling NIM: {str(e)}"}
+        logging.error(f"Error in FAISS search for query '{query}': {str(e)}")
+        return []
 
-# -------------------------
-# High-level query API
-# -------------------------
-def answer_query(query: str, k=5):
-    top = search_faiss(query, k=k)
-    concepts, related_papers = expand_with_graph(top)
-    prompt = craft_prompt(query, top, concepts, related_papers)
-    resp = call_nim_llm(prompt)
-    return {
-        "query": query,
-        "prompt": prompt,
-        "nim_response": resp.get("text"),
-        "nim_raw": resp.get("raw"),
-        "top_papers": top,
-        "concepts": concepts,
-        "related_papers": related_papers
-    }
+def query_neo4j(concepts):
+    related = []
+    try:
+        with driver.session() as session:
+            for c in concepts:
+                result = session.run("""
+                    MATCH (e:Entity {name:$c})--(n) RETURN DISTINCT n.name LIMIT 5
+                """, c=c)
+                concept_related = [r["n.name"] for r in result]
+                logging.info(f"Neo4j query for concept '{c}' returned {len(concept_related)} related entities")
+                related += concept_related
+        return list(set(related))
+    except Exception as e:
+        logging.error(f"Error querying Neo4j for concepts {concepts}: {str(e)}")
+        return []
 
-
-
-# --- Existing imports ---
-# from faiss_utils import search_faiss
-# from nim_api import query_nim
-
-# -------------------------
-# New helper to expand search results using Knowledge Graph
-def expand_with_graph(paper_meta_list, graph_path="kg.graphml", max_concepts=10):
-    if not Path(graph_path).exists():
-        return [], []
-    G = nx.read_graphml(graph_path)
-
-    papers = [m["id"] for m in paper_meta_list]
-    concepts = []
-    for pid in papers:
-        if pid not in G:
-            continue
-        for nbr in G.neighbors(pid):
-            if G.nodes[nbr].get("type") == "concept":
-                concepts.append(G.nodes[nbr].get("name", nbr))
-
-    # Deduplicate and limit
-    concepts = list(dict.fromkeys(concepts))[:max_concepts]
-
-    related_papers = set()
-    for c in concepts:
-        node_id = f"concept:{c}"
-        if node_id not in G:
-            continue
-        for nbr in G.neighbors(node_id):
-            if G.nodes[nbr].get("type") == "paper" and nbr not in papers:
-                related_papers.add(nbr)
-
-    return concepts, list(related_papers)
-
-
-
-# -------------------------
-# CLI / test
-# -------------------------
-if __name__ == "__main__":
-    q = "best approaches for low-resource NER in medical text"
-    out = answer_query(q)
-    print(out["nim_response"])
+def answer_query(query, k=5):
+    try:
+        logging.info(f"Processing query: {query}")
+        doc_ids = search_faiss(query, k)
+        concepts = [w for w in query.split() if len(w) > 3]
+        related = query_neo4j(concepts)
+        context = f"Docs: {doc_ids}\nRelated: {related}"
+        answer = generate_answer(query, context)
+        logging.info(f"Generated answer for query '{query}'")
+        return {"answer": answer, "top_docs": doc_ids, "concepts": concepts, "related_docs": related}
+    except Exception as e:
+        logging.error(f"Error generating answer for query '{query}': {str(e)}")
+        return {"answer": "", "top_docs": [], "concepts": [], "related_docs": []}
